@@ -47,7 +47,8 @@ app.whenReady().then(async () => {
       : snipPinBoot(),
   );
 
-  const webPreferences = { preload, contextIsolation: true, nodeIntegration: false, sandbox: false };
+  // 与包内真实窗口同一套 webPreferences（sandbox: true）—— 冒烟要能证明沙箱下 preload 照常工作
+  const webPreferences = { preload, contextIsolation: true, nodeIntegration: false, sandbox: true };
 
   const ov = new BrowserWindow({ show: false, width: 200, height: 100, webPreferences });
   const ovErrors = [];

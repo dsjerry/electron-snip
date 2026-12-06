@@ -126,7 +126,8 @@ export function startScrollCapture(shot: DisplayShot, region: Rect, config: Scro
       preload: cfg.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // preload 只用 contextBridge / ipcRenderer，页面不碰 Node —— 沙箱开得起
+      sandbox: true,
     },
   });
   bar.setAlwaysOnTop(true, 'screen-saver');
@@ -373,7 +374,8 @@ function ensureMinimapWindow(rect: Electron.Rectangle): BrowserWindow {
       preload: cfg.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // preload 只用 contextBridge / ipcRenderer，页面不碰 Node —— 沙箱开得起
+      sandbox: true,
     },
   });
   win.setAlwaysOnTop(true, 'screen-saver');

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- 新增主进程会话状态机的回归测试（`tests/snipper-session.test.ts` + `tests/helpers/fake-electron.ts`）：假 electron + 抓屏闸门构造时序，覆盖启动期并发、收尾链跨会话、pick 等其余屏、`install()` 重入、IPC 发送方校验、`dispose()` 后不冒会话。7 条用例逐一把对应修复反向打回去验证过都能检出。
+- 修复截图会话：其余屏抓屏的等待收敛到 `waitForRest()`（导出 / 钉图 / pick 移交共用），超时定时器返回前清掉，不再留悬挂 timer；`install()` 返回的卸载函数被后续 `install()` 顶替后变成空操作，不会连带摘掉后一次注册的同名 handler。
+
+- 安全加固：遮罩 / 贴图 / 录制控制条 / 长图控制条与小地图窗口全部改为 `sandbox: true`（preload 只用 `contextBridge` / `ipcRenderer`，页面是 IIFE 产物不碰 Node）；冒烟脚本同步改成沙箱配置并验证通过。
+- 安全加固：本包 IPC 只认**自己创建**的遮罩 / 贴图窗口（`rejectForeign`）。宿主把 `electron-snip/preload` 挂到自己的页面上时，`pin:boot`（整屏截图）、`pin:action`、`overlay:export`、`overlay:copyText` 等一律拒绝并记一条日志。
+- 文档：README 平台注意补上安装脚本（npm 只读**宿主根项目**的 `allowScripts`，依赖包内的同名字段不生效）与打包（`get-windows` 的 `main` 可执行文件、`koffi` 的 `.node` 需要 `asarUnpack`，否则窗口吸附 / 自动滚动**静默降级**）。
+
+- 修复截图会话：其余屏抓屏的收尾链不再跨会话 —— 旧链不再清掉新会话的 `pendingRest`（导出 / 钉图会漏等其余屏、拼接缺一块），也不再把新会话刚藏起来的宿主窗口放回来（会被截进新截图）。
+- 修复截图会话：`start()` / `pick()` 启动期间（等权限 / 抓屏）重复触发一律忽略，不再并行抓屏互相覆盖 `hiddenWindows` / `session` / `pendingRest`；抓屏途中被 `cancel()` / `dispose()` 收场则放弃本次会话，不再在 `dispose()` 之后冒出孤儿遮罩窗口。
+- 修复 pick 移交：`pick()` 确认时与其余屏抓屏赛跑（与导出 / 钉图同一规则），选区落在晚到的那块屏上不再静默失败；等待期间定住选区，重复的 Enter / 双击不会移交两次。
+- 修复 `install()` 重入：重复安装先摘掉旧注册（同一通道二次 `handle` 会抛 “second handler”），返回的卸载函数幂等且只摘本次注册；`installRecord` / `installScroll` 同样先摘旧注册。
 - 长图自动滚动支持 macOS：CGEvent 注入滚轮事件（与 Windows 的 SendInput 同一抽象，见 `scroll/injector.ts`），按视口比例步进；需要「辅助功能」权限，缺失时引导并回退手动模式。
 - 长图拼接加固：探针改为按行方差挑选的高对比行并加第二段探针互证（重复内容的假匹配不再拼进长图）；自动检测吸底固定带并在对齐 / 追加时剔除；失配提示改为「向上滚回一点再继续」。
 - 录制新增 MP4 输出：控制条渲染进程用 WebCodecs 编 H.264，配零依赖的手写 MP4 封装器（faststart）；编码器以 `buildMp4` 从浏览器可用的 `electron-snip/record/mp4` 导出，供宿主自绘控制条复用。

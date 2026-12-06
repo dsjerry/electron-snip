@@ -135,7 +135,8 @@ export function startRecording(opts: RecordOptions, hooks: RecordHooks): boolean
       preload: opts.config.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // preload 只用 contextBridge / ipcRenderer，页面不碰 Node —— 沙箱开得起
+      sandbox: true,
     },
   });
   bar.setAlwaysOnTop(true, 'screen-saver');

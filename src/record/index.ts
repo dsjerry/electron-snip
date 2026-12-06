@@ -13,6 +13,8 @@ export { buildGif, type StoredFrame } from './pipeline';
 
 /** 注册录制的四条 IPC 通道，返回卸载函数。 */
 export function installRecord(ipcMain: IpcMain): () => void {
+  // 重入保护：重复 install 会让 ipcMain.handle 抛 “second handler”，先摘掉旧注册
+  for (const ch of [CH.recordBoot, CH.recordAction, CH.recordDone]) ipcMain.removeHandler(ch);
   ipcMain.handle(CH.recordBoot, (e) => bootRecording(e.sender));
   ipcMain.handle(CH.recordAction, (e, payload: RecordActionPayload) => handleRecordAction(e.sender, payload));
   ipcMain.handle(CH.recordDone, (e, payload: RecordDonePayload) => finishRecording(e.sender, payload));

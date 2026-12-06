@@ -197,8 +197,30 @@ macOS 使用 Vision，Windows 使用 WinRT OCR，均为系统自带、离线运�
 ## 平台注意 · Platform notes
 
 - **macOS**：遮罩窗口需要 `enableLargerThanScreen`，否则菜单栏区域无法框选。屏幕录制权限归属启动它的终端（开发模式）。窗口吸附用 `get-windows`（关闭了辅助功能与屏幕录制检查，不触发额外权限框）。`get-windows` 的坐标与 DIP 对齐已在双屏环境下核实。
-- **Windows**：遮罩 `thickFrame: false`，避免 Aero Snap 造成几像素偏移。`get-windows` 依赖预编译二进制，安装时需允许它的 install 脚本（包内 `allowScripts` 已声明）。自动滚动依赖可选依赖 `koffi`。
-- 遮罩、贴图、控制条都 `setContentProtection(true)`，不会被截进任何截图。
+- **Windows**：遮罩 `thickFrame: false`，避免 Aero Snap 造成几像素偏移。`get-windows` 依赖预编译二进制（node-pre-gyp，装不上会现场 node-gyp 编译）。自动滚动依赖可选依赖 `koffi`。
+- **安装脚本**（npm ≥ 11.6）：`get-windows` 与 `koffi` 都带 `install` 脚本。npm 只读**宿主根项目**的 `allowScripts` —— 依赖包自己 package.json 里的同名字段不生效（npm 会对非根 workspace 告警并忽略），所以要在**你自己的** package.json 里声明，否则 `npm install-scripts ls` 会把它们列为未覆盖：
+
+  ```json
+  {
+    "allowScripts": {
+      "get-windows@10.0.0": true,
+      "koffi@3.3.2": true
+    }
+  }
+  ```
+
+  也可以用 `npm install-scripts approve get-windows koffi` 直接写进根 package.json。
+
+- **打包（asar）**：`get-windows` 在 macOS 上要 exec 包内的 `main` 可执行文件，`koffi` 要加载 `.node` —— 两者都不能留在 asar 里，否则窗口吸附与自动滚动会**静默降级**（不报错，只是吸附没了）。electron-builder：
+
+  ```json
+  { "build": { "asarUnpack": ["**/node_modules/get-windows/**", "**/node_modules/koffi/**"] } }
+  ```
+
+  `rendererDir` / `preloadPath` 指向 asar 内的路径没问题，Electron 能直接读。
+
+- 遮罩、贴图、控制条都 `setContentProtection(true)`，不会被截进任何截图；它们都是 `sandbox: true` + `contextIsolation: true`，preload 只暴露 `window.snip` 那套固定 API。
+- 本包的 IPC 只认**自己创建的**遮罩 / 贴图窗口（`rejectForeign`）。宿主把 `electron-snip/preload` 挂到自己的页面上时，那些渲染进程会被拒绝并记一条日志。
 
 窗口层的不变量（抓屏时序、层级、DPI 换算）写在它们所保护的代码旁边的注释里。
 

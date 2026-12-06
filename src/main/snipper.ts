@@ -120,6 +120,13 @@ export function createSnipper(opts: SnipOptions): Snipper {
   let readyTimer: NodeJS.Timeout | null = null;
   /** 其余屏的抓屏 + 补窗；确认选区前要等它落地，否则拼接会缺一块 */
   let pendingRest: Promise<void> | null = null;
+  /** 正在起会话（等权限 / 抓屏）：期间重复的 start / pick 一律忽略 */
+  let starting = false;
+  /**
+   * 会话纪元：起会话与收场各 +1。抓屏是异步的，途中被 cancel / dispose 收场过，
+   * 落地后据此放弃本次会话 —— 否则 dispose 之后还会冒出孤儿遮罩窗口。
+   */
+  let epoch = 0;
   const pinReadyWaiters = new Map<number, (ok: boolean) => void>();
   /** 独立图片贴图：等 renderer 来 pin:boot 取数据 */
   const pendingImages = new Map<number, { png: Buffer; width: number; height: number; editMode: boolean }>();
@@ -153,6 +160,20 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   const overlays = new OverlayPool({ preloadPath: opts.preloadPath, rendererDir: opts.rendererDir }, overlayHooks);
   const pins = new PinRegistry({ preloadPath: opts.preloadPath, rendererDir: opts.rendererDir });
+
+  // ---------------------------------------------------------------- IPC 发送方校验
+
+  /**
+   * 只认本包自己创建的遮罩 / 贴图窗口。宿主若把本包 preload 挂到自己的页面上
+   * （常见误用），那些渲染进程不该能读走整屏截图、写剪贴板或弹存盘框。
+   *
+   * @returns true = 非自家窗口，调用方直接丢弃这次 IPC。
+   */
+  function rejectForeign(sender: WebContents, channel: string): boolean {
+    if (overlays.owns(sender.id) || pins.owns(sender.id)) return false;
+    log.warn(`[snip] 拒绝非自家窗口的 IPC channel=${channel} sender=${sender.id}`);
+    return true;
+  }
 
   // ---------------------------------------------------------------- 自家窗口
 
@@ -374,15 +395,39 @@ export function createSnipper(opts: SnipOptions): Snipper {
   // ---------------------------------------------------------------- 截图会话
 
   async function beginSession(pickOpts: PickOptions | null): Promise<void> {
+    // 抓屏是异步的：两个 beginSession 并行会各自 hideOwnWindows（后一次覆盖
+    // 前一次的 hiddenWindows —— 前一次藏起来的宿主窗口再也回不来），还会各自
+    // 覆盖 session / pendingRest / readyTimer。启动期间重复触发一律忽略。
+    if (starting) {
+      log.warn('[snip] 截图正在启动，忽略新的截图请求');
+      return;
+    }
     if (session?.handedOff) {
       log.warn('[snip] 已有移交给宿主的会话，忽略新的截图请求');
       return;
     }
     if (session) cancel('restart');
 
+    starting = true;
+    /** 本次启动的纪元；收场（cancel / dispose）会把 epoch 推过它 */
+    const mine = ++epoch;
+    try {
+      await startSession(pickOpts, () => epoch !== mine);
+    } finally {
+      starting = false;
+    }
+  }
+
+  /**
+   * 真正起会话。`aborted()` 为 true 说明等权限 / 等抓屏期间被收场过 ——
+   * 此时不能再冒出会话（dispose 之后更不能留下孤儿遮罩窗口）。
+   */
+  async function startSession(pickOpts: PickOptions | null, aborted: () => boolean): Promise<void> {
     // macOS 10.15+ 抓屏受「屏幕录制」权限管，缺失时截出来只有桌面壁纸 ——
     // 未授权就引导去系统设置，不起会话（非 darwin 恒通过）
     if (!(await ensureScreenCaptureAccess())) return;
+    // 权限引导期间被收场：此时还没藏窗口、也没通知宿主，直接作罢
+    if (aborted()) return;
 
     // 抓屏必须发生在任何遮罩窗口创建之前，否则会把自己截进去
     hideOwnWindows();
@@ -396,6 +441,9 @@ export function createSnipper(opts: SnipOptions): Snipper {
     const primary = displayAtCursor(displays);
     const rest = displays.filter((d) => d.id !== primary.id);
     const restPromise = Promise.all(rest.map(async (d) => ({ shots: await captureDisplays([d], displays) })));
+    // 主屏失败 / 途中放弃时没人接这个 promise：先挂个兜底，免得变成
+    // unhandledRejection 崩宿主（会话活着时由 pendingRest 链记详情）
+    restPromise.catch(() => {});
 
     const t0 = performance.now();
     let primaryShots: DisplayShot[];
@@ -412,6 +460,15 @@ export function createSnipper(opts: SnipOptions): Snipper {
       return;
     }
     log.info(`[snip] 抓屏（光标屏）${Math.round(performance.now() - t0)}ms`);
+
+    // 抓屏期间被 cancel / dispose 收场：宿主窗口已由收场恢复，这里只把
+    // 自己发出去的 onStateChange(true) 配平，然后作罢
+    if (aborted()) {
+      log.warn('[snip] 抓屏期间会话已收场，放弃本次截图');
+      opts.onStateChange?.(false);
+      opts.focusHost?.();
+      return;
+    }
 
     session = {
       shots: [...primaryShots],
@@ -459,10 +516,10 @@ export function createSnipper(opts: SnipOptions): Snipper {
         if (session === own) own.sourceApp = list[0]?.owner;
       })
       .catch((err: unknown) => log.warn('[snip] 来源应用探测失败', err));
-    pendingRest = restPromise
+    const restChain: Promise<void> = restPromise
       .then((list) => {
         // 会话可能已经取消 / 重启，别把旧抓屏结果塞进新会话
-        if (!own || session !== own) return;
+        if (session !== own) return;
         for (const { shots } of list) {
           own.shots.push(...shots);
           spawnOverlays(shots);
@@ -472,13 +529,17 @@ export function createSnipper(opts: SnipOptions): Snipper {
       })
       .catch((err: unknown) => log.error('[snip] 其余屏抓屏失败', err))
       .then(() => {
+        // 只在**仍是本次会话**时收尾。旧链跨到下一个会话有两种后果：
+        // ① 无条件清 pendingRest：新会话的导出 / 钉图不再等其余屏 → 拼接缺一块；
+        // ② 新会话还在抓屏（session 尚未落地）时 restoreWindows 会把它刚藏起来的
+        //    宿主窗口放回来 → 被截进新截图。
+        if (session !== own) return;
         pendingRest = null;
         // 宿主窗口（此前截到的钉图等）等**所有屏都抓完**再放回来，
         // 否则它们可能出现在还没抓的那块屏的截图里
-        if (!session || session === own) {
-          restoreWindows((win) => opts.keepHiddenAfterPin?.(win) ?? false);
-        }
+        restoreWindows((win) => opts.keepHiddenAfterPin?.(win) ?? false);
       });
+    pendingRest = restChain;
   }
 
   /** 建（或复用）遮罩窗口并加载页面；窗口加载完成前不参与 ready 判定。 */
@@ -616,7 +677,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
           s.selection = fullDisplayAt(screen.getCursorScreenPoint());
         }
         if (s.pick) {
-          handOff(s, s.pick);
+          void handOff(s, s.pick);
           break;
         }
         // 主流语义：双击 / Enter = **复制**（不是「确认进钉图」）
@@ -655,7 +716,8 @@ export function createSnipper(opts: SnipOptions): Snipper {
   // --------------------------------------------------- 遮罩阶段的标注
 
   /** 遮罩换了标注工具：记下来并广播给其余遮罩（跨屏画图要用同一个工具）。 */
-  function onOverlayTool(_sender: WebContents, tool: ToolId): void {
+  function onOverlayTool(sender: WebContents, tool: ToolId): void {
+    if (rejectForeign(sender, CH.overlayTool)) return;
     const s = session;
     if (!s || s.activeTool === tool) return;
     s.activeTool = tool;
@@ -726,17 +788,51 @@ export function createSnipper(opts: SnipOptions): Snipper {
   }
 
   /** pick 模式的确认：收起遮罩但保留会话（宿主流程期间隐藏的宿主窗口不恢复），由宿主 release() 收尾。 */
-  function handOff(s: Session, pick: PickOptions): void {
+  async function handOff(s: Session, pick: PickOptions): Promise<void> {
     const sel = s.selection;
     if (!sel) return;
+    // 先定住选区：等其余屏期间 16ms 轮询不能再改它，重复的 Enter / 双击也不能再移交一次
+    stopPoll(s);
+    s.phase = 'confirming';
+    broadcast();
+
+    // 与 runExport / confirmSnip 同一个坑：其余屏可能还没抓完。选区落在晚到的那块屏上时
+    // bestRegionOnDisplay 找不到 —— 不等的话用户按了没反应，onPick 永远不触发
+    if (!(await waitForRest(s))) return;
+
     const found = bestRegionOnDisplay(s.shots, sel);
     if (!found) {
       log.warn('[snip] 移交失败：选区不在任何已截取的屏上');
+      // 放回 adjusting：让用户还能改选区重试，别把会话卡死在 confirming
+      s.phase = 'adjusting';
+      broadcast();
       return;
     }
     s.handedOff = true;
     hideOverlays();
     pick.onPick({ shot: s.shots[found.index], region: found.region, sourceApp: s.sourceApp });
+  }
+
+  /**
+   * 等其余屏的抓屏落地（最多 `CAPTURE_WAIT_MS`）。分批抓屏时晚到的那块屏
+   * 不等就会在拼接里是空的；超时定时器在返回前清掉，不留悬挂 timer。
+   *
+   * @returns false = 等待期间会话被取消 / 重开，调用方必须作罢。
+   */
+  async function waitForRest(s: Session): Promise<boolean> {
+    if (!pendingRest) return true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        pendingRest,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CAPTURE_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return session === s;
   }
 
   async function runExport(kind: 'copy' | 'save'): Promise<void> {
@@ -752,10 +848,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
     // 分批抓屏可能还没补完 —— 与 confirmSnip 同一个坑：不等的话，
     // 晚到那块屏在拼接里就是空的
-    if (pendingRest) {
-      await Promise.race([pendingRest, new Promise((resolve) => setTimeout(resolve, CAPTURE_WAIT_MS))]);
-      if (session !== s) return; // 等待期间被取消 / 重开过会话
-    }
+    if (!(await waitForRest(s))) return;
 
     const hostDisplayId = toolbarDisplayFor(s);
     const data: OverlayComposePayload = {
@@ -784,6 +877,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
     kind: 'copy' | 'save',
     png: Uint8Array,
   ): Promise<PinActionResult> {
+    if (rejectForeign(sender, CH.overlayExport)) return { ok: false, error: '非本包窗口' };
     if (!session) return { ok: false, error: '截图会话已结束' };
     if (png.byteLength === 0) return { ok: false, error: '图片数据为空' };
     // 来源应用要赶在 cancel 前取（收场之后会话就没了）
@@ -826,6 +920,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** 遮罩回传本屏标注（本屏 DIP）。只在历史变化时调，不是每帧。 */
   function onOverlayShapes(sender: WebContents, shapes: Shape[]): void {
+    if (rejectForeign(sender, CH.overlayShapes)) return;
     const s = session;
     if (!s) return;
     s.shapesByContents.set(sender.id, shapes);
@@ -834,6 +929,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** 遮罩回传本屏拖画中的草稿（本屏 DIP）。拖画期间按帧合并成一条。 */
   function onOverlayDraft(sender: WebContents, draft: Shape | null): void {
+    if (rejectForeign(sender, CH.overlayDraft)) return;
     const s = session;
     if (!s) return;
     broadcastRemoteDraft(s, sender.id, draft);
@@ -845,6 +941,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
    * 其余屏改画拖动副本 —— 不滤的话旧位、新位会叠着画两份。
    */
   function onOverlayInFlight(sender: WebContents, index: number | null): void {
+    if (rejectForeign(sender, CH.overlayInFlight)) return;
     const s = session;
     if (!s) return;
     s.inFlightByContents.set(sender.id, index);
@@ -895,6 +992,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** 文字输入框开合 —— 打字时 Enter / Esc 交给渲染进程，别被会话吃掉。 */
   function onOverlayEditState(sender: WebContents, textEditing: boolean): void {
+    if (rejectForeign(sender, CH.overlayEditState)) return;
     const s = session;
     if (!s) return;
     if (textEditing) s.editText.add(sender.id);
@@ -930,11 +1028,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
     }
 
     // 分批抓屏可能还没补完：不等的话，晚到那块屏在拼接里就是空的
-    if (pendingRest) {
-      await Promise.race([pendingRest, new Promise((resolve) => setTimeout(resolve, CAPTURE_WAIT_MS))]);
-      // 等待期间用户可能 Esc / 重开过会话
-      if (session !== s) return;
-    }
+    if (!(await waitForRest(s))) return;
 
     const selection = s.selection;
     const outScale = resolveOutScale(s.shots, selection);
@@ -1002,6 +1096,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** renderer 拼接完成并调用 pin:ready 时，唤醒等待者（真就绪 → ok=true）。 */
   function markPinReady(sender: WebContents): void {
+    if (rejectForeign(sender, CH.pinReady)) return;
     const resolve = pinReadyWaiters.get(sender.id);
     if (resolve) {
       pinReadyWaiters.delete(sender.id);
@@ -1072,6 +1167,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** renderer 调 pin:boot 时拿到拼接所需的全部数据。 */
   function onPinBoot(sender: WebContents): PinBootPayload | null {
+    if (rejectForeign(sender, CH.pinBoot)) return null;
     const s = session;
     if (!s && pendingImages.has(sender.id)) return takePendingImage(sender);
     if (!s || s.pendingPin?.webContents.id !== sender.id) {
@@ -1099,6 +1195,7 @@ export function createSnipper(opts: SnipOptions): Snipper {
 
   /** 贴图窗口的动作（按钮 / 快捷键 / 滚轮）。 */
   async function onPinAction(sender: WebContents, payload: PinAction): Promise<PinActionResult> {
+    if (rejectForeign(sender, CH.pinAction)) return { ok: false, error: '非本包窗口' };
     const win = BrowserWindow.fromWebContents(sender);
     if (!win || win.isDestroyed()) return { ok: false, error: '窗口已关闭' };
     try {
@@ -1156,6 +1253,8 @@ export function createSnipper(opts: SnipOptions): Snipper {
   }
 
   function teardown(reason: string, notify: boolean): void {
+    // 抓屏途中的启动也要作废：startSession 落地后据此放弃（见 epoch）
+    epoch++;
     const s = session;
     session = null;
     if (s) log.info(`[snip] 结束截图 (${reason}) phase=${s.phase} handedOff=${s.handedOff}`);
@@ -1205,10 +1304,12 @@ export function createSnipper(opts: SnipOptions): Snipper {
     overlayEditState: (sender, textEditing) => onOverlayEditState(sender, textEditing),
     overlayExport: (sender, kind, png) => onOverlayExport(sender, kind, png),
     overlayFocus: (sender) => {
+      if (rejectForeign(sender, CH.overlayFocus)) return;
       const win = BrowserWindow.fromWebContents(sender);
       if (win && win.isVisible()) win.focus();
     },
-    overlayCopyText: async (text) => {
+    overlayCopyText: async (sender, text) => {
+      if (rejectForeign(sender, CH.overlayCopyText)) return { ok: false, error: '非本包窗口' };
       try {
         copyText(text);
         return { ok: true };
@@ -1230,26 +1331,49 @@ export function createSnipper(opts: SnipOptions): Snipper {
     closePins: () => pins.closeAll(),
     setPinsMouseIgnore: (ignore: boolean) => pins.setIgnoreAll(ignore),
     install(target: IpcMain): () => void {
+      // 重入保护：同一个通道注册两次会让 ipcMain.handle 直接抛 “second handler”，
+      // 而单槽的 uninstallIpc / uninstallScreen 会被后一次覆盖 —— 先把旧的摘干净
+      uninstallScreen?.();
+      uninstallIpc?.();
+      uninstallScreen = null;
+      uninstallIpc = null;
+
       // 屏幕变化（分辨率 / 拔插）时正在进行的截图无法再对齐，直接收场
       const onDisplayChange = () => {
         if (session) cancel('display-changed');
       };
       screen.on('display-metrics-changed', onDisplayChange);
       screen.on('display-removed', onDisplayChange);
-      uninstallScreen = () => {
+      const removeScreen = (): void => {
         screen.off('display-metrics-changed', onDisplayChange);
         screen.off('display-removed', onDisplayChange);
       };
-      uninstallIpc = installIpc(target, handlers);
-      return () => {
-        uninstallScreen?.();
-        uninstallIpc?.();
+      const removeIpc = installIpc(target, handlers);
+
+      /**
+       * 幂等卸载。`live` 为 false 有两种来源：已经卸过一次，或被后续 `install()`
+       * 顶替（那次 install 已经把本次注册摘干净了）—— 两种都不该再动通道，
+       * 否则会连带摘掉**后一次** install 注册的同名 handler。
+       */
+      let live = true;
+      const uninstall = (): void => {
+        if (!live) return;
+        live = false;
+        removeScreen();
+        removeIpc();
+        if (uninstallScreen === uninstall) uninstallScreen = null;
+        if (uninstallIpc === uninstall) uninstallIpc = null;
       };
+      uninstallScreen = uninstall;
+      uninstallIpc = uninstall;
+      return uninstall;
     },
     dispose(): void {
       cancel('dispose');
       uninstallScreen?.();
       uninstallIpc?.();
+      uninstallScreen = null;
+      uninstallIpc = null;
       overlays.destroyAll();
       pins.closeAll();
     },

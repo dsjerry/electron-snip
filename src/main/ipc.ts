@@ -23,7 +23,7 @@ export interface SnipHandlers {
   overlayEditState(sender: WebContents, textEditing: boolean): void;
   overlayExport(sender: WebContents, kind: 'copy' | 'save', png: Uint8Array): Promise<PinActionResult>;
   overlayFocus(sender: WebContents): void;
-  overlayCopyText(text: string): Promise<PinActionResult>;
+  overlayCopyText(sender: WebContents, text: string): Promise<PinActionResult>;
   pinBoot(sender: WebContents): PinBootPayload | null;
   pinReady(sender: WebContents): void;
   pinAction(sender: WebContents, payload: PinAction): Promise<PinActionResult>;
@@ -58,7 +58,7 @@ export function installIpc(target: IpcMain, h: SnipHandlers): () => void {
     h.overlayEditState(e.sender, payload.textEditing),
   );
   target.handle(track(CH.overlayFocus), (e) => h.overlayFocus(e.sender));
-  target.handle(track(CH.overlayCopyText), (_e, payload: { text: string }) => h.overlayCopyText(payload.text));
+  target.handle(track(CH.overlayCopyText), (e, payload: { text: string }) => h.overlayCopyText(e.sender, payload.text));
   target.handle(track(CH.overlayExport), (e, payload: { kind: 'copy' | 'save'; png: Uint8Array }) =>
     h.overlayExport(e.sender, payload.kind, payload.png),
   );

@@ -47,7 +47,9 @@ export class PinRegistry {
         preload: this.opts.preloadPath,
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        // preload 只用 contextBridge / ipcRenderer，页面是 IIFE 产物不碰 Node ——
+        // 沙箱开得起：渲染进程被攻破也拿不到 Node 能力
+        sandbox: true,
       },
     });
 
@@ -73,6 +75,14 @@ export class PinRegistry {
     });
     this.pins.add(win);
     return win;
+  }
+
+  /** 该 webContents 是不是本注册表创建的贴图窗口 —— IPC 发送方校验用。 */
+  owns(contentsId: number): boolean {
+    for (const win of this.pins) {
+      if (!win.isDestroyed() && win.webContents.id === contentsId) return true;
+    }
+    return false;
   }
 
   load(win: BrowserWindow): Promise<void> {

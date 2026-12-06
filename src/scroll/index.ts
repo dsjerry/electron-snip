@@ -18,6 +18,8 @@ export interface ScrollHooks {
 
 /** 注册长图的两条 IPC 通道，返回卸载函数。 */
 export function installScroll(ipcMain: IpcMain, hooks: ScrollHooks): () => void {
+  // 重入保护：重复 install 会让 ipcMain.handle 抛 “second handler”，先摘掉旧注册
+  for (const ch of [CH.scrollAction, CH.scrollMinimap]) ipcMain.removeHandler(ch);
   ipcMain.handle(CH.scrollAction, (e, payload: ScrollActionPayload) => handleScrollAction(e.sender, payload, hooks));
   ipcMain.handle(CH.scrollMinimap, (e, payload: ScrollMinimapPayload) => onScrollMinimap(e.sender, payload));
   return () => {
