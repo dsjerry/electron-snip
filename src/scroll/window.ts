@@ -9,6 +9,7 @@ import { CH } from '../shared/channels';
 import { cropShot } from '../shared/crop';
 import { placeBar } from '../shared/placement';
 import { log } from '../main/log';
+import { frameDiff, PROBE_SPAN, STABLE_EPSILON } from '../scroll/match';
 import { MAC_INJECTION_HINT, macAccessibilityTrusted, prepareAutoScroll, type ScrollInjector } from './injector';
 import type {
   DisplayShot,
@@ -23,6 +24,11 @@ import type {
 export interface ScrollConfig {
   preloadPath: string;
   rendererDir: string;
+  /**
+   * 轮廓窗（选区框）显示出来之后的回调。宿主在这里收起遮罩：
+   * 轮廓窗的边框跟遮罩里的选区框样式一致，两者接力时用户看不到“选区跳了一下”。
+   */
+  onOutlineReady?: () => void;
 }
 
 let cfg: ScrollConfig = { preloadPath: '', rendererDir: '' };
@@ -67,6 +73,11 @@ interface ScrollState {
 }
 
 let state: ScrollState | null = null;
+
+/** 上一帧的像素：判断内容有没有停稳（自动滚动的注入时机） */
+let lastFrame: Uint8Array | null = null;
+/** 内容是否已停稳（相邻两帧的差异低于阈值即视为停稳） */
+let contentSettled = true;
 
 export function isScrolling(): boolean {
   return state !== null;
@@ -156,8 +167,13 @@ export function startScrollCapture(shot: DisplayShot, region: Rect, config: Scro
     .loadURL(outlineDataUrl(region, d.bounds))
     .then(() => {
       if (!outline.isDestroyed()) outline.showInactive();
+      // 轮廓窗到位了：宿主这时收起遮罩，两者严丝合缝地接力
+      cfg.onOutlineReady?.();
     })
-    .catch((err: unknown) => log.error('[scroll] 轮廓窗加载失败', err));
+    .catch((err: unknown) => {
+      log.error('[scroll] 轮廓窗加载失败', err);
+      cfg.onOutlineReady?.();
+    });
   void loadScrollPage(bar, 'bar')
     .then(() => {
       if (!bar.isDestroyed()) {
@@ -192,6 +208,8 @@ export function stopScrollCapture(): void {
   if (!s) return;
   state = null;
   if (s.timer) clearInterval(s.timer);
+  lastFrame = null;
+  contentSettled = true;
   for (const win of [s.bar, s.outline, s.minimap]) {
     if (win && !win.isDestroyed()) win.destroy();
   }
@@ -200,7 +218,16 @@ export function stopScrollCapture(): void {
 
 // ------------------------------------------------------------ 自动滚动
 
-const AUTO_SCROLL_INTERVAL_MS = 500;
+/**
+ * 两次注入之间的最小间隔（毫秒）。注入不再由固定定时器驱动，而是**跟着抓帧
+ * 走**：内容停稳了才注下一步（见 grabFrame 里的注入点）。
+ */
+const AUTO_SCROLL_MIN_INTERVAL_MS = 300;
+/**
+ * 内容迟迟不停稳时的兜底：超过这么久还没停稳（页面自己在持续滚动 / 有动画）
+ * 就照常注入，否则自动滚动会彻底停摆。
+ */
+const AUTO_SCROLL_SETTLE_TIMEOUT_MS = 1500;
 /** Windows：每个速度档对应的每次注入滚轮格数（一格 = WHEEL_DELTA 120） */
 const AUTO_NOTCHES: Record<ScrollSpeed, number> = {
   slow: 1,
@@ -222,12 +249,13 @@ const AUTO_STEP_FRACTION: Record<ScrollSpeed, number> = {
 const AUTO_STEP_MIN_DIP = 24;
 
 let auto: {
-  timer: NodeJS.Timeout;
   injector: ScrollInjector;
   /** 当前速度档的注入量：win32 = 滚轮格数，mac = DIP 像素步长（speed 可热切换） */
   amount: number;
   /** 上一拍的光标位置 —— 判断是用户在动鼠标还是程序上次的落点 */
   lastCursor: { x: number; y: number } | null;
+  /** 上次注入的时刻（毫秒） */
+  lastInjectAt: number;
 } | null = null;
 /** 自动滚动速度（未启动时切换也记着，启动即生效） */
 let autoSpeed: ScrollSpeed = 'normal';
@@ -258,53 +286,45 @@ export async function startAutoScroll(): Promise<ScrollActionResult> {
   // 并且 auto 残留会让之后的会话永远无法自动滚动
   if (state !== session || auto) return { ok: false, error: '录制会话已结束' };
   const region = session.region;
-  const bar = session.barBounds;
   // 启动时把光标放到选区中心一次，之后光标完全归用户管。
   // 坐标系按平台分：win32 SetCursorPos 吃物理像素；mac CGEvent 吃全局点（DIP）
   const centerDip = { x: region.x + region.width / 2, y: region.y + region.height / 2 };
   prepared.injector.place(process.platform === 'darwin' ? centerDip : screen.dipToScreenPoint(centerDip));
-  const amount =
-    process.platform === 'win32'
-      ? AUTO_NOTCHES[autoSpeed]
-      : Math.max(AUTO_STEP_MIN_DIP, Math.floor(region.height * AUTO_STEP_FRACTION[autoSpeed]));
-  const timer = setInterval(() => {
-    if (!state || !auto) return;
-    const cursor = screen.getCursorScreenPoint();
-    // 用户在动鼠标（与上一拍位置差 > 4 DIP）→ 本拍不注入：移向控制条
-    // 的路上滚动立即停手，按钮随手就能点；停住不动才继续注入
-    const moved =
-      auto.lastCursor !== null && Math.hypot(cursor.x - auto.lastCursor.x, cursor.y - auto.lastCursor.y) > 4;
-    auto.lastCursor = cursor;
-    // 光标在选区内且不在控制条上才注入 —— 悬停控制条时滚轮会打在
-    // 控制条自己身上，按钮就没法点了
-    if (!moved && pointInRect(region, cursor) && !pointInRect(bar, cursor)) {
-      auto.injector.stepDown(auto.amount);
-    }
-  }, AUTO_SCROLL_INTERVAL_MS);
   auto = {
-    timer,
     injector: prepared.injector,
-    amount,
+    amount: autoStepAmount(session),
     lastCursor: null,
+    lastInjectAt: 0,
   };
   log.info(`[scroll] 自动滚动已启动（${autoSpeed}）`);
   return { ok: true };
 }
 
+/**
+ * 一步该滚多远（mac = DIP 步长，win32 = 滚轮格数）。
+ *
+ * 步长必须**小于视口**：拼接靠「上一帧的末尾内容」做锚点，锚点一旦滚出
+ * 视口就再也对不上（整帧被丢弃，长图从此不长）。这里再按显示器的缩放比
+ * 扣掉探针带需要的余量，保证锚点永远留在画面里。
+ */
+function autoStepAmount(session: ScrollState): number {
+  if (process.platform === 'win32') return AUTO_NOTCHES[autoSpeed];
+  const d = screen.getAllDisplays().find((x) => x.id === session.displayId);
+  const scale = d && d.scaleFactor > 0 ? d.scaleFactor : 1;
+  const want = Math.floor(session.region.height * AUTO_STEP_FRACTION[autoSpeed]);
+  // 视口高（物理像素）要容得下探针带 + 一点余量
+  const maxDip = session.region.height - (PROBE_SPAN + 8) / scale;
+  return Math.max(AUTO_STEP_MIN_DIP, Math.min(want, Math.floor(maxDip)));
+}
+
 /** 切换自动滚动速度（快/中/慢改变每次注入的步长，热生效）。 */
 export function setAutoScrollSpeed(speed: ScrollSpeed): void {
   autoSpeed = speed;
-  if (auto && state) {
-    auto.amount =
-      process.platform === 'win32'
-        ? AUTO_NOTCHES[speed]
-        : Math.max(AUTO_STEP_MIN_DIP, Math.floor(state.region.height * AUTO_STEP_FRACTION[speed]));
-  }
+  if (auto && state) auto.amount = autoStepAmount(state);
 }
 
 export function stopAutoScroll(): void {
   if (!auto) return;
-  clearInterval(auto.timer);
   auto = null;
 }
 
@@ -319,10 +339,88 @@ async function grabFrame(): Promise<void> {
     const frame = cropShot(shot, s.region);
     if (s.bar.isDestroyed()) return;
     s.bar.webContents.send(CH.scrollFrame, frame);
+    noteFrameMotion(frame);
+    maybeInjectAutoScroll();
   } catch (err) {
     log.error('[scroll] 抓帧失败', err);
   } finally {
     if (state === s) s.busy = false;
+  }
+}
+
+/**
+ * 记录相邻两帧的差异 —— 内容**停稳了没有**。
+ *
+ * 自动滚动据此决定何时注下一步：内容还在动（原生应用的平滑滚动动画、
+ * 惯性滚动）就说明上一帧抓的是动画中间帧，对不上锚点；等它停稳再注入，
+ * 抓到的帧才能拼进去。
+ */
+function noteFrameMotion(frame: { pixels: Uint8Array; width: number; height: number }): void {
+  const prev = lastFrame;
+  lastFrame = frame.pixels;
+  if (!prev || prev.length !== frame.pixels.length) {
+    contentSettled = true;
+    return;
+  }
+  contentSettled = frameDiff(prev, frame.pixels, frame.width, frame.height) <= STABLE_EPSILON;
+}
+
+/**
+ * 自动滚动：这一步要不要注入滚轮。
+ *
+ * - **内容停稳了才注**：上一段内容还没被抓到、拼进去就注下一步，内容会在两次
+ *   抓帧之间滚出视口，锚点没了 → 每一帧都被拼接器当成失配丢掉，长图永远
+ *   停在初始那点内容（整屏 Retina 抓屏要几百毫秒时必现）；
+ * - 停不下来（页面自己在滚 / 有循环动画）时用超时兜底，否则自动滚动彻底停摆；
+ * - 两次注入之间至少隔一个最小间隔，避免一帧里连注好几步。
+ */
+export function shouldInjectAutoScroll(opts: {
+  settled: boolean;
+  now: number;
+  lastInjectAt: number;
+  minIntervalMs: number;
+  settleTimeoutMs: number;
+}): boolean {
+  const since = opts.now - opts.lastInjectAt;
+  if (since < opts.minIntervalMs) return false;
+  if (opts.settled) return true;
+  return since >= opts.settleTimeoutMs;
+}
+
+/**
+ * 自动滚动的注入点：跟抓帧走，不跟固定定时器走。
+ *
+ * 固定节奏注入有个致命问题：**注入比抓帧快**（或两者相位锁定）时，上一步
+ * 还没被抓到就被下一步顶掉了 —— 内容滚出视口，锚点没了，每一帧都被拼接器
+ * 当成失配丢掉，长图永远停在初始那点内容。这里改成：内容停稳了才注下一步，
+ * 抓帧节奏（哪怕整屏 Retina 抓屏要几百毫秒）自然就把注入节奏带下来了。
+ */
+function maybeInjectAutoScroll(): void {
+  const s = state;
+  const a = auto;
+  if (!s || !a) return;
+  const now = Date.now();
+  if (
+    !shouldInjectAutoScroll({
+      settled: contentSettled,
+      now,
+      lastInjectAt: a.lastInjectAt,
+      minIntervalMs: AUTO_SCROLL_MIN_INTERVAL_MS,
+      settleTimeoutMs: AUTO_SCROLL_SETTLE_TIMEOUT_MS,
+    })
+  ) {
+    return;
+  }
+  const cursor = screen.getCursorScreenPoint();
+  // 用户在动鼠标（与上一拍位置差 > 4 DIP）→ 本拍不注入：移向控制条
+  // 的路上滚动立即停手，按钮随手就能点；停住不动才继续注入
+  const moved = a.lastCursor !== null && Math.hypot(cursor.x - a.lastCursor.x, cursor.y - a.lastCursor.y) > 4;
+  a.lastCursor = cursor;
+  // 光标在选区内且不在控制条上才注入 —— 悬停控制条时滚轮会打在
+  // 控制条自己身上，按钮就没法点了
+  if (!moved && pointInRect(s.region, cursor) && !pointInRect(s.barBounds, cursor)) {
+    a.injector.stepDown(a.amount);
+    a.lastInjectAt = now;
   }
 }
 
@@ -401,7 +499,13 @@ export function onScrollMinimap(sender: WebContents, payload: ScrollMinimapPaylo
   s.minimap.webContents.send(CH.scrollMinimap, payload);
 }
 
-/** 轮廓页：区域本体全透明，压暗与边框都画在**区域外**，不污染抓帧。 */
+/**
+ * 轮廓页：区域本体全透明，压暗与边框都画在**区域外**，不污染抓帧。
+ *
+ * 边框样式跟遮罩里的选区框**一模一样**（先黑后白各 1px，都压在区域边上）：
+ * 长图接手时遮罩收起、轮廓窗顶上，两者必须严丝合缝 —— 否则用户看到的是
+ * “选区框跳了一下、还变蓝变粗了”（旧版用的是 3px 蓝框，位置还外扩 3px）。
+ */
 function outlineDataUrl(region: Rect, display: Rect): string {
   const x = Math.round(region.x - display.x);
   const y = Math.round(region.y - display.y);
@@ -411,8 +515,8 @@ function outlineDataUrl(region: Rect, display: Rect): string {
       position: fixed;
       left: ${x}px; top: ${y}px;
       width: ${Math.round(region.width)}px; height: ${Math.round(region.height)}px;
-      outline: 3px solid #2f6fed;
-      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+      border: 1px solid rgba(0, 0, 0, 0.85);
+      box-shadow: inset 0 0 0 1px #ffffff, 0 0 0 9999px rgba(0, 0, 0, 0.45);
     }
   </style></head><body><div class="hole"></div></body></html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;

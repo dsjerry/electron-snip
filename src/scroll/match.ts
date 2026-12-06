@@ -17,6 +17,15 @@
 export const SIG_COLS = 64;
 /** 平均行差超过它视为未对上（丢帧），避免把动画中间帧拼进去 */
 export const MATCH_THRESHOLD = 10;
+/**
+ * 画面**在动**时的严格阈值：只有几乎逐像素重合才收。
+ *
+ * 原生应用的平滑滚动动画里，帧是相邻两行的混合（亚像素位移），行指纹对不上
+ * 但差距还没到 MATCH_THRESHOLD —— 于是动画中间帧被拼进长图，留下一条条
+ * “鬼影”带。要求近乎精确的重合才收：整数像素滚动的帧照样收（那本来就是
+ * 清晰的），混合帧一律丢掉。
+ */
+export const MATCH_THRESHOLD_MOVING = 2;
 /** 探针行数：从候选带里按方差挑出的锚行数量 */
 export const PROBE_ROWS = 24;
 /** 探针候选带的宽度（行）：方差挑选的搜索范围，也决定探针的最大相对偏移 */
@@ -39,8 +48,8 @@ export const STATIC_ROW_EPSILON = 1.5;
  * 返回值 ≤ STABLE_EPSILON 即认为画面稳定，可以拼接。
  */
 export function frameDiff(
-  prev: Uint8ClampedArray,
-  cur: Uint8ClampedArray,
+  prev: Uint8Array | Uint8ClampedArray,
+  cur: Uint8Array | Uint8ClampedArray,
   width: number,
   height: number,
   sample = 4,

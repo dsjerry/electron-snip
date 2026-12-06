@@ -5,6 +5,7 @@ import {
   estimateStickyBottom,
   frameDiff,
   MATCH_THRESHOLD,
+  MATCH_THRESHOLD_MOVING,
   PROBE_ROWS,
   PROBE_SPAN,
   rowSig,
@@ -367,22 +368,26 @@ function startBar(): void {
       return;
     }
     const { bestT, best } = alignFrame(acc, probe, strip, stripSigs, contentHeight);
+    // 画面在动时收紧阈值：平滑滚动动画的中间帧是相邻两行的混合，行指纹
+    // “差不太多”但逐像素并不重合 —— 收进来就是一条鬼影带。整数像素滚动
+    // 的帧逐像素重合，照收不误。
+    const limit = moving ? MATCH_THRESHOLD_MOVING : MATCH_THRESHOLD;
     // 双探针互证：更靠上的第二段高方差行按相对位置再验一次，
     // 重复内容（表格 / 消息流 / feed）里主探针的假匹配在这里被否掉
     let verified = true;
-    if (best <= MATCH_THRESHOLD) {
+    if (best <= limit) {
       const secEnd = acc.height - span;
       const secSpan = Math.min(PROBE_SPAN, secEnd);
       if (secSpan >= PROBE_ROWS) {
         const secondary = selectProbe(acc.sigs, secEnd, secSpan, PROBE_ROWS);
-        verified = verifyProbe(acc, probe, secondary, bestT, stripSigs, MATCH_THRESHOLD);
+        verified = verifyProbe(acc, probe, secondary, bestT, stripSigs, limit);
       }
     }
     // 视口框：锚点行对上了 strip 的 bestT 行，所以 strip 第 0 行对应
     // acc 的 anchor - bestT 行 —— 那是当前屏幕内容在长图里的位置
     viewTop = Math.max(0, Math.min(acc.height, probe.anchor - bestT));
     viewHeight = height;
-    if (best > MATCH_THRESHOLD || !verified) {
+    if (best > limit || !verified) {
       // 没对上 / 互证失败：本帧丢弃，不追加任何内容（错位追加会造成重复，
       // 且不可自愈）。滚动恢复对齐后自动续接；持续失配提示用户往回滚
       desyncFrames++;
