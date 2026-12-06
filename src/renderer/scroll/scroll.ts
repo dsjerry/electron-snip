@@ -8,8 +8,10 @@ import {
   PROBE_ROWS,
   PROBE_SPAN,
   rowSig,
+  selectAnchor,
   selectProbe,
   STABLE_EPSILON,
+  updateStickyBand,
   verifyProbe,
 } from '../../scroll/match';
 import { toClamped } from '../../shared/bytes';
@@ -51,8 +53,10 @@ let desyncFrames = 0;
 /** 上一帧像素：运动判定（frameDiff）用 —— 吸底估计与首帧建缓冲都依赖运动帧对 */
 let prevStrip: Uint8ClampedArray | null = null;
 /**
- * 已确认的吸底固定带高度（物理行）。取历史估计的最大值：多扣的行下一帧
- * 视口还盖得住、会补回来；少扣会把固定带反复拼进长图，错误不可自愈。
+ * 已确认的吸底固定带高度（物理行）。**只在累积缓冲建立之前定下**，
+ * 之后只允许按 `updateStickyBand` 的规则微调（增长以本帧追加量为上限）：
+ * 固定带一变宽，帧的内容区就变窄，已对齐的累积缓冲末尾会被挤出搜索范围，
+ * 长图会静默错位（见 updateStickyBand 的说明）。
  */
 let stickyF = 0;
 /**
@@ -306,12 +310,11 @@ function startBar(): void {
     const moving = motion > STABLE_EPSILON;
 
     // 吸底固定带估计：只在**运动帧对**上做 —— 静止对分不清「没滚」和
-    // 「整条都是固定 UI」。取历史最大值（宁大勿小）：多扣的行下一帧视口
-    // 还盖得住、会补回来；少扣会把固定带反复拼进长图，错误不可自愈
-    if (moving && prevStrip) {
-      const est = estimateStickyBottom(prevStrip, strip, width, height, stickyCap);
-      stickyF = Math.min(stickyCap, Math.max(stickyF, est));
-    }
+    // 「整条都是固定 UI」。估计**不立即生效**：固定带突然变大会把已对齐的
+    // 累积缓冲末尾挤出内容区，长图从此错位。带的更新延后到本帧追加之后，
+    // 并限制增长幅度（见 updateStickyBand）。
+    const bandEst = moving && prevStrip ? estimateStickyBottom(prevStrip, strip, width, height, stickyCap) : null;
+
     const firstStrip = prevStrip;
     prevStrip = strip;
 
@@ -324,6 +327,8 @@ function startBar(): void {
         updateStatus();
         return;
       }
+      // 建缓冲前定带：缓冲与带同源，之后带只按 updateStickyBand 的规则微调
+      stickyF = Math.min(stickyCap, Math.max(stickyF, bandEst ?? 0));
       const content = height - stickyF;
       if (content <= PROBE_SPAN + 4) return;
       acc = {
@@ -350,10 +355,17 @@ function startBar(): void {
     // 探针 = 累积缓冲**内容区末尾**一段带里方差最高的行，在新帧的内容区
     // 任意位置定位它。不能用「帧顶对帧底」的重叠模型：选区带着静止的
     // 标题栏 / 工具栏时内容在框架之下滚动，帧顶永远不变。
+    // 末尾平坦（纯色区块）时锚点不可靠，往回找（见 selectAnchor）；找不到
+    // 可靠锚点就不对齐 —— 宁可丢帧，也不能把长图拼错。
     const stripSigs: Float32Array[] = [];
     for (let r = 0; r < contentHeight; r++) stripSigs.push(rowSig(strip, r, width));
     const span = Math.min(PROBE_SPAN, acc.height);
-    const probe = selectProbe(acc.sigs, acc.height, span, PROBE_ROWS);
+    const probe = selectAnchor(acc.sigs, acc.height, PROBE_ROWS);
+    if (!probe) {
+      desyncFrames++;
+      updateStatus();
+      return;
+    }
     const { bestT, best } = alignFrame(acc, probe, strip, stripSigs, contentHeight);
     // 双探针互证：更靠上的第二段高方差行按相对位置再验一次，
     // 重复内容（表格 / 消息流 / feed）里主探针的假匹配在这里被否掉
@@ -396,6 +408,9 @@ function startBar(): void {
     idleFrames = 0;
     bottomNotified = false;
     appendStrip(strip, appendStart, newRows);
+    // 固定带更新：增长以本帧追加量为上限（再多就把已对齐的末尾挤出内容区），
+    // 缩小不限（误判的固定带能自愈，被扣的行随后补回长图）
+    if (bandEst !== null) stickyF = updateStickyBand(stickyF, bandEst, newRows, stickyCap);
     resumeAutoIfNeeded();
     updateStatus();
   });

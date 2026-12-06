@@ -105,6 +105,8 @@ export interface Probe {
   span: number;
   /** 选中的相对偏移（升序） */
   offsets: number[];
+  /** 选中行里的最高方差 —— 太低说明这段内容太平坦，锚点不可靠 */
+  maxVariance: number;
 }
 
 /**
@@ -123,7 +125,33 @@ export function selectProbe(sigs: Float32Array[], end: number, span: number, cou
     .sort((a, b) => a - b);
   const anchor = picked[0];
   const offsets = picked.map((r) => r - anchor);
-  return { anchor, span: offsets[offsets.length - 1], offsets };
+  return { anchor, span: offsets[offsets.length - 1], offsets, maxVariance: candidates[0]?.variance ?? 0 };
+}
+
+/** 锚点行的方差门槛：低于它 = 这段内容太平坦，当锚点不可靠 */
+export const PROBE_MIN_VARIANCE = 8;
+/** 末尾平坦时往回找锚点的段数（每段 PROBE_SPAN 行）—— 再往前的行早已滚出视口 */
+const PROBE_BAND_STEPS = 8;
+
+/**
+ * 选锚点：从累积缓冲末尾往回找**方差足够高**的行。
+ *
+ * 末尾一小段平坦（纯色区块、低对比区域）时不能硬用：纯色行的指纹就是
+ * 「这一行的亮度」，页面上到处是同样的亮度，匹配会落到任意位置 —— 长图
+ * 从此静默错位（重复 / 缺一段），而且帧仍然"匹配得上"，不报失配。
+ * 所以：
+ * - 末尾平坦就**逐段往回扩大搜索**，直到找到方差够高的行（段落边界那一行
+ *   通常方差最高：接缝处最可靠）；
+ * - 整段缓冲都平坦 → 返回 null：这一帧不对齐（宁可丢帧，也不能拼错）。
+ */
+export function selectAnchor(sigs: Float32Array[], end: number, count: number): Probe | null {
+  for (let step = 0; step < PROBE_BAND_STEPS; step++) {
+    const windowEnd = end - step * PROBE_SPAN;
+    if (windowEnd <= 0) break;
+    const probe = selectProbe(sigs, windowEnd, Math.min(PROBE_SPAN, windowEnd), count);
+    if (probe.maxVariance >= PROBE_MIN_VARIANCE) return probe;
+  }
+  return null;
 }
 
 /** 探针在新帧 t 处的签名差：探针行 anchor+offset 对齐到 t+offset，逐行求签名差均值。 */
@@ -175,8 +203,10 @@ export function alignFrame(
   stripSigs: Float32Array[],
   limit: number,
 ): { bestT: number; best: number } {
-  // t + probe.span 是探针最深的行号，必须留在内容区（limit-1）之内
-  const last = Math.max(0, limit - 1 - probe.span);
+  // t + probe.span 是探针最深的行号，必须留在内容区（limit-1）之内；
+  // 探针比内容区还宽时根本无处可放 —— 直接判定没对上（也不越界访问）
+  const last = limit - 1 - probe.span;
+  if (last < 0) return { bestT: 0, best: Infinity };
   const diffs: number[] = [];
   let minDiff = Infinity;
   for (let t = 0; t <= last; t++) {
@@ -239,6 +269,26 @@ export function appendRange(
 ): { start: number; rows: number } {
   const start = bestT + (contentBottom - anchor);
   return { start, rows: Math.max(0, contentHeight - start) };
+}
+
+/**
+ * 吸底固定带（帧底部不动的 UI）的高度更新策略。
+ *
+ * 固定带一变窄，帧的**内容区**就跟着变窄 —— 而内容区是探针的搜索范围：
+ * 已经对齐的累积缓冲末尾（= 上一帧内容区的最后一行）会被挤出搜索范围，
+ * 下一帧必然失配。更糟的是失配未必报错：帧仍能"匹配"到，只是对到了错误的
+ * 偏移，于是长图从那里开始**静默错位**（重复 / 缺一段）。
+ *
+ * 因此：
+ * - **增长**以本帧追加的行数为上限 —— 追加 N 行，内容区最多窄 N 行，
+ *   累积缓冲的末尾一定还在内容区里，对齐不会断；
+ * - **缩小**不限 —— 固定带是误判的（页面上的一大块纯色区域被当成了吸底 UI）
+ *   时，缩小让内容区恢复，被误扣的行随后会补回长图。
+ */
+export function updateStickyBand(current: number, estimate: number, appended: number, cap: number): number {
+  if (estimate <= current) return Math.max(0, estimate);
+  const grow = Math.min(estimate - current, Math.max(0, appended));
+  return Math.min(cap, current + grow);
 }
 
 /**

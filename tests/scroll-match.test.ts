@@ -8,9 +8,11 @@ import {
   PROBE_ROWS,
   PROBE_SPAN,
   rowSig,
+  selectAnchor,
   selectProbe,
   sigVariance,
   STABLE_EPSILON,
+  updateStickyBand,
   verifyProbe,
   type AccView,
 } from '../src/scroll/match';
@@ -69,13 +71,14 @@ function stitcher(h: number) {
     feed(strip: Uint8ClampedArray): AccView | null {
       const motion = prev ? frameDiff(prev, strip, W, h) : 0;
       const moving = motion > STABLE_EPSILON;
-      if (moving && prev) {
-        stickyF = Math.min(cap, Math.max(stickyF, estimateStickyBottom(prev, strip, W, h, cap)));
-      }
+      // 固定带估计先不生效，等本帧追加之后再按 updateStickyBand 提交
+      const bandEst = moving && prev ? estimateStickyBottom(prev, strip, W, h, cap) : null;
       const first = prev;
       prev = strip;
       if (!acc) {
         if (!first || !moving) return null;
+        // 建缓冲前定带：缓冲与带同源，之后带只按 updateStickyBand 的规则微调
+        stickyF = Math.min(cap, Math.max(stickyF, bandEst ?? 0));
         acc = { data: new Uint8ClampedArray(0), width: W, height: 0, sigs: [] };
         appendTo(first, 0, h - stickyF);
       }
@@ -83,7 +86,8 @@ function stitcher(h: number) {
       const stripSigs: Float32Array[] = [];
       for (let r = 0; r < contentHeight; r++) stripSigs.push(rowSig(strip, r, W));
       const span = Math.min(PROBE_SPAN, acc.height);
-      const probe = selectProbe(acc.sigs, acc.height, span, PROBE_ROWS);
+      const probe = selectAnchor(acc.sigs, acc.height, PROBE_ROWS);
+      if (!probe) return acc;
       const { bestT, best } = alignFrame(acc, probe, strip, stripSigs, contentHeight);
       if (best > MATCH_THRESHOLD) return acc;
       const secEnd = acc.height - span;
@@ -93,7 +97,10 @@ function stitcher(h: number) {
         if (!verifyProbe(acc, probe, secondary, bestT, stripSigs, MATCH_THRESHOLD)) return acc;
       }
       const { start, rows } = appendRange(acc.height, probe.anchor, bestT, contentHeight);
-      if (rows > 0) appendTo(strip, start, rows);
+      if (rows > 0) {
+        appendTo(strip, start, rows);
+        if (bandEst !== null) stickyF = updateStickyBand(stickyF, bandEst, rows, cap);
+      }
       return acc;
     },
     get acc(): AccView | null {
@@ -124,6 +131,25 @@ function expectStrictlyIncreasing(idx: number[]): void {
     expect(idx[i]).toBeGreaterThan(idx[i - 1]);
   }
   expect(new Set(idx).size).toBe(idx.length);
+}
+
+/** 累积缓冲与页面前缀逐字节比对，返回连续一致的行数 */
+function contiguousPrefixRows(acc: AccView, page: Uint8ClampedArray): number {
+  let n = 0;
+  while (n < acc.height) {
+    const a = acc.data.subarray(n * W * 4, (n + 1) * W * 4);
+    const b = page.subarray(n * W * 4, (n + 1) * W * 4);
+    let same = true;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) break;
+    n++;
+  }
+  return n;
 }
 
 describe('长图拼接：不重复、不乱序', () => {
@@ -211,6 +237,25 @@ describe('吸底固定带', () => {
     expect(idx).toEqual(Array.from({ length: idx.length }, (_, i) => i));
     // 循环边界 top + (H - F) <= 800：最后一帧 top=540，内容覆盖到 800 行
     expect(idx.length).toBe(800);
+  });
+
+  it('页面上的一大块纯色区域被误判成固定带：长图仍与页面逐行一致', () => {
+    // 回归：视口底部落在页面的一块纯色区域上时，两帧的对应行一模一样，
+    // 「底部没动」的估计把它当成了吸底固定带。固定带一变宽，帧的内容区就
+    // 变窄，已对齐的累积缓冲末尾被挤出搜索范围 —— 拼接器重新对到了错误的
+    // 偏移，长图从那以后静默错位（重复 / 缺一段），而且不报失配。
+    const PAGE_ROWS = 3000;
+    const page = makePage(PAGE_ROWS);
+    // 800..1000 是纯色区域（模拟一大块留白 / 单色区块）
+    for (let r = 800; r < 1000; r++) {
+      page.fill(255, r * W * 4, (r + 1) * W * 4);
+    }
+    const s = stitcher(H);
+    for (let top = 0; top + H <= 2400; top += 30) s.feed(frameAt(page, top, H));
+    const acc = s.acc!;
+    // 累积缓冲必须就是页面 [0, N) 的连续副本（逐字节）
+    expect(contiguousPrefixRows(acc, page)).toBe(acc.height);
+    expect(acc.height).toBeGreaterThan(2000);
   });
 });
 
