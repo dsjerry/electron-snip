@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ColumnCropper } from '../src/scroll/columns';
 import {
   alignFrame,
   appendRange,
@@ -54,37 +55,37 @@ function frameAt(page: Uint8ClampedArray, top: number, h: number): Uint8ClampedA
  * 首帧等第一对运动帧才按内容区入缓冲；之后选探针对齐、互证、追加。
  * 返回当前累积缓冲（未建立时为 null —— 渲染端此状态由兜底帧导出）。
  */
-function stitcher(h: number) {
+function stitcher(h: number, width: number = W) {
   let acc: AccView | null = null;
   let prev: Uint8ClampedArray | null = null;
   let stickyF = 0;
   const cap = Math.floor(h / 3);
   const appendTo = (strip: Uint8ClampedArray, srcRow: number, count: number): void => {
-    const next = new Uint8ClampedArray((acc!.height + count) * W * 4);
+    const next = new Uint8ClampedArray((acc!.height + count) * width * 4);
     next.set(acc!.data);
-    next.set(strip.subarray(srcRow * W * 4, (srcRow + count) * W * 4), acc!.height * W * 4);
+    next.set(strip.subarray(srcRow * width * 4, (srcRow + count) * width * 4), acc!.height * width * 4);
     acc!.data = next;
-    for (let r = 0; r < count; r++) acc!.sigs.push(rowSig(strip, srcRow + r, W));
+    for (let r = 0; r < count; r++) acc!.sigs.push(rowSig(strip, srcRow + r, width));
     acc!.height += count;
   };
   return {
     feed(strip: Uint8ClampedArray): AccView | null {
-      const motion = prev ? frameDiff(prev, strip, W, h) : 0;
+      const motion = prev ? frameDiff(prev, strip, width, h) : 0;
       const moving = motion > STABLE_EPSILON;
       // 固定带估计先不生效，等本帧追加之后再按 updateStickyBand 提交
-      const bandEst = moving && prev ? estimateStickyBottom(prev, strip, W, h, cap) : null;
+      const bandEst = moving && prev ? estimateStickyBottom(prev, strip, width, h, cap) : null;
       const first = prev;
       prev = strip;
       if (!acc) {
         if (!first || !moving) return null;
         // 建缓冲前定带：缓冲与带同源，之后带只按 updateStickyBand 的规则微调
         stickyF = Math.min(cap, Math.max(stickyF, bandEst ?? 0));
-        acc = { data: new Uint8ClampedArray(0), width: W, height: 0, sigs: [] };
+        acc = { data: new Uint8ClampedArray(0), width, height: 0, sigs: [] };
         appendTo(first, 0, h - stickyF);
       }
       const contentHeight = h - stickyF;
       const stripSigs: Float32Array[] = [];
-      for (let r = 0; r < contentHeight; r++) stripSigs.push(rowSig(strip, r, W));
+      for (let r = 0; r < contentHeight; r++) stripSigs.push(rowSig(strip, r, width));
       const span = Math.min(PROBE_SPAN, acc.height);
       const probe = selectAnchor(acc.sigs, acc.height, PROBE_ROWS);
       if (!probe) return acc;
@@ -305,5 +306,82 @@ describe('探针选择与互证', () => {
     // 帧内容区高 300 → 追加 [120, 300) 共 180 行
     expect(appendRange(500, 440, 60, 300)).toEqual({ start: 120, rows: 180 });
     expect(appendRange(500, 440, 60, 100)).toEqual({ start: 120, rows: 0 });
+  });
+});
+
+describe('选区里有固定侧边栏（sticky）', () => {
+  const SW = 96;
+  const SH = 300;
+  const SIDEBAR_W = 30;
+  const PAGE_ROWS = 4000;
+
+  /** 合成页面（宽 SW，滚动内容） */
+  const page = new Uint8ClampedArray(PAGE_ROWS * SW * 4);
+  for (let r = 0; r < PAGE_ROWS; r++) {
+    for (let x = 0; x < SW; x++) {
+      const [R, G, B] = pixel(r, x);
+      const i = (r * SW + x) * 4;
+      page[i] = R;
+      page[i + 1] = G;
+      page[i + 2] = B;
+      page[i + 3] = 255;
+    }
+  }
+
+  /** 视口帧：左侧固定侧栏（内容不随 top 变）+ 右侧滚动内容 */
+  function frameWithSidebar(top: number, h: number): Uint8ClampedArray {
+    const out = new Uint8ClampedArray(h * SW * 4);
+    for (let r = 0; r < h; r++) {
+      for (let x = 0; x < SW; x++) {
+        const i = (r * SW + x) * 4;
+        if (x < SIDEBAR_W) {
+          const [R, G, B] = pixel(r + 5000, x);
+          out[i] = R;
+          out[i + 1] = G;
+          out[i + 2] = B;
+        } else {
+          const src = ((top + r) * SW + x) * 4;
+          out[i] = page[src];
+          out[i + 1] = page[src + 1];
+          out[i + 2] = page[src + 2];
+        }
+        out[i + 3] = 255;
+      }
+    }
+    return out;
+  }
+
+  /** 页面行的「内容列」指纹 */
+  const pageKey = (r: number): string =>
+    Array.from(page.subarray(r * SW * 4 + SIDEBAR_W * 4, (r + 1) * SW * 4)).join(',');
+
+  it('不裁固定列：侧栏的「完美匹配位」把锚点带偏 —— 长图根本长不大', () => {
+    const s = stitcher(SH, SW);
+    for (let top = 0; top + SH <= 1500; top += 60) s.feed(frameWithSidebar(top, SH));
+    const acc = s.acc!;
+    // 侧栏在每一帧里逐像素相同 → 拼接器对到侧栏上 → 内容拼不进去
+    expect(acc.height).toBeLessThan(600);
+  });
+
+  it('裁掉固定列后：内容逐行对应页面，不重不漏', () => {
+    const cropper = new ColumnCropper();
+    const s = stitcher(SH, SW - SIDEBAR_W);
+    for (let top = 0; top + SH <= 1500; top += 60) {
+      const frames = cropper.push({ pixels: frameWithSidebar(top, SH), width: SW, height: SH });
+      for (const f of frames) s.feed(new Uint8ClampedArray(f.pixels));
+    }
+    const acc = s.acc!;
+    const width = SW - SIDEBAR_W;
+    const lookup = new Map<string, number>();
+    for (let r = 0; r < PAGE_ROWS; r++) lookup.set(pageKey(r), r);
+    const idx: number[] = [];
+    for (let r = 0; r < acc.height; r++) {
+      const key = Array.from(acc.data.subarray(r * width * 4, (r + 1) * width * 4)).join(',');
+      const at = lookup.get(key);
+      if (at === undefined) throw new Error(`第 ${r} 行不是页面的任何一行`);
+      idx.push(at);
+    }
+    expect(idx.length).toBe(1500);
+    for (let i = 1; i < idx.length; i++) expect(idx[i]).toBeGreaterThan(idx[i - 1]);
   });
 });

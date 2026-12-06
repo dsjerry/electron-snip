@@ -16,6 +16,7 @@ import {
   verifyProbe,
 } from '../../scroll/match';
 import { toClamped } from '../../shared/bytes';
+import { ColumnCropper } from '../../scroll/columns';
 
 /**
  * 滚动截长图的拼接器（控制条渲染进程）。
@@ -77,6 +78,8 @@ interface Accum {
 }
 
 let acc: Accum | null = null;
+/** 固定列裁剪器：把 sticky 侧边栏 / 悬浮按钮 / 页面留白从拼图里摘出去 */
+const cropper = new ColumnCropper();
 let idleFrames = 0;
 
 /** 当前滚动方式：manual = 用户滚滚轮；auto = 主进程注入滚轮 */
@@ -301,7 +304,22 @@ function startBar(): void {
 
   window.snip.scroll.frame((frame: ScrollFramePayload) => {
     const strip = new Uint8ClampedArray(frame.pixels);
-    const { width, height } = frame;
+    // 固定列（sticky 侧边栏 / 悬浮按钮 / 页面留白）先裁掉再拼：它们在帧间
+    // 一动不动，既是完美匹配位（会把锚点带偏 → 同一张卡片连出三张），又会被
+    // 原样拼进长图、每滚一步重复一段。范围要等第一对运动帧才能定，定下来
+    // 之前的帧由裁剪器缓冲（宽度得从头到尾一致，拼接器才认）。
+    const ready = cropper.push({ pixels: strip, width: frame.width, height: frame.height });
+    if (ready.length === 0) {
+      // 范围还没定：这一帧进不了缓冲，但兜底导出要用它（页面没滚就导出）
+      if (!acc) fallbackFrame = { pixels: strip, width: frame.width, height: frame.height };
+      updateStatus();
+      return;
+    }
+    for (const f of ready) processFrame(f.pixels, f.width, f.height);
+  });
+
+  /** 一帧的拼接处理（裁剪之后的帧）。 */
+  function processFrame(strip: Uint8ClampedArray, width: number, height: number): void {
     /** 吸底固定带的行数上限：固定 UI 超过视口 1/3 时对齐本身就不成立 */
     const stickyCap = Math.floor(height / 3);
 
@@ -418,7 +436,7 @@ function startBar(): void {
     if (bandEst !== null) stickyF = updateStickyBand(stickyF, bandEst, newRows, stickyCap);
     resumeAutoIfNeeded();
     updateStatus();
-  });
+  }
 
   /** 到底停注后再次出现新内容 → 自动恢复注入（懒加载长页会先误判到底） */
   function resumeAutoIfNeeded(): void {
