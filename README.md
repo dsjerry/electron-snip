@@ -31,6 +31,24 @@ npm install electron-snip
 
 Requires Electron `>=43` (peer dependency). Also installable directly from GitHub.
 
+> ⚠️ **npm ≥ 11.6 必须批准安装脚本，否则两个原生能力会静默失效**：
+> `get-windows`（**窗口吸附**，macOS / Windows 都要它）装不上原生二进制时，
+> 悬浮窗口高亮会直接消失（不报错）；`koffi`（**自动滚动**）同理。
+> 依赖包自己 package.json 里的 `allowScripts` **不生效**（npm 只读宿主根项目的），
+> 所以要在**你自己的** package.json 里声明：
+>
+> ```json
+> {
+>   "allowScripts": {
+>     "get-windows@10.0.0": true,
+>     "koffi@3.3.2": true
+>   }
+> }
+> ```
+>
+> 或者直接 `npm install-scripts approve get-windows koffi`（写进根 package.json）✓
+> —— 装完记得 `npm rebuild get-windows koffi`。
+
 ## 快速开始 · Quick start
 
 ```ts

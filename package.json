@@ -1,6 +1,6 @@
 {
   "name": "electron-snip",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Electron 跨屏截图 SDK：框选、遮罩、标注、贴图、复制 / 保存",
   "type": "module",
   "license": "MIT",
@@ -30,6 +30,7 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./package.json": "./package.json",
     "./preload": "./dist/preload.cjs",
     "./renderer/*": "./dist/renderer/*",
     "./annotations": {

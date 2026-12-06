@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- 修：`exports` 补 `"./package.json"` 入口 —— 之前读包版本 / 元数据的工具会撞 `ERR_PACKAGE_PATH_NOT_EXPORTED`。
+- 文档：安装章节加醒目提示 —— npm ≥ 11.6 不批准 `get-windows` / `koffi` 的安装脚本时，**窗口吸附**与**自动滚动**会静默失效（不是报错，是功能没了）。
+
 ## 0.1.0（首次发布）
 
 - 修复长图里的**固定侧边栏 / 悬浮按钮**：选区里的 fixed / sticky UI 在每一帧里逐像素相同，
