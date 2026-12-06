@@ -163,5 +163,12 @@
   },
   "optionalDependencies": {
     "koffi": "3.3.2"
+  },
+  "homepage": "https://github.com/dsjerry/electron-snip#readme",
+  "bugs": {
+    "url": "https://github.com/dsjerry/electron-snip/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

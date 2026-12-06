@@ -18,7 +18,7 @@ An Electron screenshot SDK: multi-display region selection (mixed DPI), window s
 | 框选、跨屏、窗口吸附、标注           | 核心功能，macOS 手动测试通过（窗口吸附坐标已在双屏环境核实）；Windows 待验证        |
 | 钉成贴图、独立图片贴图（`pinImage`） | macOS 手动测试通过                                                                  |
 | 系统 OCR（`electron-snip/ocr`）      | 实现覆盖 macOS（Vision）与 Windows（WinRT）；两者均待实机验证                       |
-| 长图（`electron-snip/scroll`）       | 手动滚动待实机验证；Windows 自动滚动（koffi 注入）待验证                            |
+| 长图（`electron-snip/scroll`）       | 手动 / 自动滚动（macOS CGEvent、Windows koffi 注入）均已实机验证；固定 UI 自动摘除  |
 | 录制（`electron-snip/record`）       | GIF / MP4 / PNG 序列，已通过真实抓屏冒烟（macOS）；**录制中标注与点击涟漪尚未提供** |
 
 ## 安装 · Install
