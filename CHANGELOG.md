@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- 发布流程：新增 `v*` tag 触发的发布 workflow，通过 npm Trusted Publishing（OIDC，免 token）发布，并带 `--provenance` 构建来源证明。发布前校验 tag 与 `package.json` 版本一致，并跑 typecheck 与测试。本版本无功能改动。
+
 ## 0.1.2
 
 - 新增长图**端到端自测**（`npm run e2e:scroll`）：真实抓屏 + 真实滚动 + 真实渲染进程拼接 +
