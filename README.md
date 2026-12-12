@@ -212,6 +212,24 @@ macOS 使用 Vision，Windows 使用 WinRT OCR，均为系统自带、离线运�
 - `ensureScreenCaptureAccess()`：macOS 屏幕录制权限检查与引导（非 macOS 恒返回 `true`）。授权状态在进程内会被系统缓存，授权后需要重启应用。
 - `captureDisplays(targets, all, silent?)`：按显示器抓屏，返回原始 RGBA 位图。
 
+## 本机自测 · Local E2E
+
+长图有一条**端到端**自测脚本：真实抓屏 + 真实滚动 + 真实渲染进程拼接 + 真实导出 PNG，
+并逐像素核对产物（不重 / 不漏 / 不错位），还带一条**反向对照**（错开 37 行必须对不上，
+证明断言不是蒙混过关）。
+
+```bash
+npm run build
+npm run e2e:scroll            # 手动滚动模式
+SNIP_E2E_MODE=auto npm run e2e:scroll   # 自动滚动模式（需辅助功能权限）
+SNIP_E2E_OUT=/tmp/long.png npm run e2e:scroll   # 指定产物落盘
+```
+
+它会开一个带 **fixed 侧栏** 的长页面（Electron 自己渲染），走包里的公开 API 起长图，
+然后逐段滚动并导出，最后断言：长图高度 == 页面可滚动高度、末尾像素与页面末帧逐点相同、
+侧栏那几列被摘掉。macOS 上需要给 Electron **屏幕录制**权限；自动滚动模式还需要
+**辅助功能**权限。
+
 ## 平台注意 · Platform notes
 
 - **macOS**：遮罩窗口需要 `enableLargerThanScreen`，否则菜单栏区域无法框选。屏幕录制权限归属启动它的终端（开发模式）。窗口吸附用 `get-windows`（关闭了辅助功能与屏幕录制检查，不触发额外权限框）。`get-windows` 的坐标与 DIP 对齐已在双屏环境下核实。

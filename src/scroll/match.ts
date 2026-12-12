@@ -25,7 +25,7 @@ export const MATCH_THRESHOLD = 10;
  * “鬼影”带。要求近乎精确的重合才收：整数像素滚动的帧照样收（那本来就是
  * 清晰的），混合帧一律丢掉。
  */
-export const MATCH_THRESHOLD_MOVING = 2;
+export const MATCH_THRESHOLD_MOVING = 6;
 /** 探针行数：从候选带里按方差挑出的锚行数量 */
 export const PROBE_ROWS = 24;
 /** 探针候选带的宽度（行）：方差挑选的搜索范围，也决定探针的最大相对偏移 */

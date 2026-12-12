@@ -398,7 +398,10 @@ function startBar(): void {
       const secSpan = Math.min(PROBE_SPAN, secEnd);
       if (secSpan >= PROBE_ROWS) {
         const secondary = selectProbe(acc.sigs, secEnd, secSpan, PROBE_ROWS);
-        verified = verifyProbe(acc, probe, secondary, bestT, stripSigs, limit);
+        // 互证用**签名**阈值（宽松）：行签名是 64 列的均值，对亚像素位移与
+        // 抗锯齿噪声敏感（同一段文字滚动一格，签名就可能差 2~5）。拿主匹配的
+        // 严格像素阈值去卡互证，会把明明对上的帧全部否掉 → 长图长不大。
+        verified = verifyProbe(acc, probe, secondary, bestT, stripSigs, MATCH_THRESHOLD);
       }
     }
     // 视口框：锚点行对上了 strip 的 bestT 行，所以 strip 第 0 行对应

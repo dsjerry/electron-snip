@@ -1,6 +1,6 @@
 {
   "name": "electron-snip",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Electron 跨屏截图 SDK：框选、遮罩、标注、贴图、复制 / 保存",
   "type": "module",
   "license": "MIT",
@@ -113,7 +113,8 @@
     "smoke": "electron scripts/smoke-electron.cjs",
     "prepare": "npm run build",
     "example": "electron examples/basic/main.cjs",
-    "smoke:record": "electron scripts/smoke-record.cjs"
+    "smoke:record": "electron scripts/smoke-record.cjs",
+    "e2e:scroll": "electron scripts/e2e-scroll.cjs"
   },
   "peerDependencies": {
     "electron": ">=43"
